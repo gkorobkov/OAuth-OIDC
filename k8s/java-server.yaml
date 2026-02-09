@@ -1,0 +1,14 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: user-api
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://keycloak.local/realms/demo
+          # Например: http://keycloak.local/realms/demo
+          audience: admin   # Опционально: проверка audience
