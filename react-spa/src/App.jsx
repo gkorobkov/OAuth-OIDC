@@ -101,6 +101,24 @@ function formatUrlForDisplay(url) {
   }
 }
 
+function extractAuthParams(url) {
+  if (!url) return { code: null, state: null };
+  try {
+    const parsed = new URL(url);
+    let code = parsed.searchParams.get("code");
+    let state = parsed.searchParams.get("state");
+    if ((!code || !state) && parsed.hash) {
+      const hash = parsed.hash.startsWith("#") ? parsed.hash.slice(1) : parsed.hash;
+      const hashParams = new URLSearchParams(hash);
+      code = code || hashParams.get("code");
+      state = state || hashParams.get("state");
+    }
+    return { code, state };
+  } catch {
+    return { code: null, state: null };
+  }
+}
+
 function isLongText(value, limit = 60) {
   if (!value) return false;
   return String(value).length > limit;
@@ -120,6 +138,10 @@ export default function App() {
     if (flag) sessionStorage.removeItem("kc_login_redirect");
     return flag === "1";
   });
+  const [pkceVerifier, setPkceVerifier] = useState(() => {
+    if (typeof window === "undefined") return null;
+    return sessionStorage.getItem("kc_pkce_verifier");
+  });
   const referrer = typeof document !== "undefined" ? document.referrer : "";
 
   const [auth, setAuth] = useState({
@@ -138,6 +160,19 @@ export default function App() {
   const [initResponse, setInitResponse] = useState("-");
   const [authCode, setAuthCode] = useState(null);
   const [authState, setAuthState] = useState(null);
+  const [capturedPkce, setCapturedPkce] = useState(null);
+
+  const [urlCode] = useState(() => {
+    if (typeof window === "undefined") return null;
+    const params = new URLSearchParams(window.location.search);
+    let code = params.get("code");
+    if (!code && window.location.hash) {
+      const hash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash;
+      const hashParams = new URLSearchParams(hash);
+      code = hashParams.get("code");
+    }
+    return code;
+  });
 
   const [form, setForm] = useState({ username: "", password: "" });
   const [loading, setLoading] = useState(false);
@@ -170,12 +205,23 @@ export default function App() {
   const t = uiTexts[lang];
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const currentUrl = typeof window !== "undefined" ? window.location.href : "";
+  const arrivalParams = useMemo(
+    () => extractAuthParams(arrivalUrl || currentUrl),
+    [arrivalUrl, currentUrl]
+  );
+  const effectiveAuthCode = authCode || arrivalParams.code;
+  const effectiveAuthState = authState || arrivalParams.state;
   const silentCheckRedirectUri = origin ? `${origin}/silent-check-sso.html` : "";
   const hasAuthParams = Boolean(authCode) || Boolean(authState) || (arrivalUrl || "").includes("code=");
   const wasAuthRedirect = hasAuthParams || loginRedirectFlag;
   const pkceVerifierPlaceholder = "<pkce_verifier>";
   const arrivalHasCodeParam = /[?&]code=/.test(arrivalUrl || currentUrl || "");
   const noRedirectMessage = "No redirect from the login page was detected, and no `code` parameter is present.";
+  const redirectUri = origin ? `${origin}/` : "<redirect_uri>";
+  const pkceVerifierDisplay = pkceVerifier || pkceVerifierPlaceholder;
+  const redirectUriEncoded = encodeURIComponent(redirectUri);
+  const codeEncoded = encodeURIComponent(effectiveAuthCode || "<code>");
+  const verifierEncoded = encodeURIComponent(pkceVerifierDisplay);
 
   useEffect(() => {
     localStorage.setItem("ui_lang", lang);
@@ -183,6 +229,22 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
+
+    // Try to capture PKCE verifier before init clears it
+    try {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith("kc-callback-")) {
+          const val = JSON.parse(sessionStorage.getItem(key));
+          if (val && val.pkceCodeVerifier) {
+            setCapturedPkce(val.pkceCodeVerifier);
+            break;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to capture PKCE verifier:", e);
+    }
 
     keycloak.onAuthSuccess = () => {
       if (!mounted) return;
@@ -226,6 +288,21 @@ export default function App() {
     };
     if (silentCheckRedirectUri) {
       initOptions.silentCheckSsoRedirectUri = silentCheckRedirectUri;
+    }
+
+    if (!pkceVerifier && arrivalParams.state && typeof window !== "undefined") {
+      const stored = localStorage.getItem(`kc-callback-${arrivalParams.state}`);
+      if (stored) {
+        try {
+          const parsed = JSON.parse(stored);
+          if (parsed?.pkceCodeVerifier) {
+            sessionStorage.setItem("kc_pkce_verifier", parsed.pkceCodeVerifier);
+            setPkceVerifier(parsed.pkceCodeVerifier);
+          }
+        } catch {
+          // ignore invalid storage
+        }
+      }
     }
 
     keycloak
@@ -279,7 +356,24 @@ export default function App() {
       sessionStorage.setItem("kc_login_redirect", "1");
       sessionStorage.setItem("kc_login_referrer", window.location.href);
     }
-    keycloak.login();
+    const loginUrl = keycloak.createLoginUrl({ redirectUri: origin || undefined });
+    try {
+      const url = new URL(loginUrl);
+      const state = url.searchParams.get("state");
+      if (state) {
+        const stored = localStorage.getItem(`kc-callback-${state}`);
+        if (stored) {
+          const parsed = JSON.parse(stored);
+          if (parsed?.pkceCodeVerifier) {
+            sessionStorage.setItem("kc_pkce_verifier", parsed.pkceCodeVerifier);
+            setPkceVerifier(parsed.pkceCodeVerifier);
+          }
+        }
+      }
+    } catch {
+      // ignore parse errors
+    }
+    window.location.assign(loginUrl);
   };
 
   const handleLogout = () => {
@@ -543,12 +637,7 @@ export default function App() {
   };
   const stepDetails = [
     {
-      expected: {
-        request: formatUrlForDisplay(silentCheckFullUrl),
-        response: "authOk=<true|false>, initResponse=<200|302>",
-        requestLabel: "JS func GET",
-        copyRequest: silentCheckFullUrl !== "not initialized" ? `curl -i "${silentCheckFullUrl}"` : ""
-      },
+      expected: null,
       actual: {
         request: formatUrlForDisplay(silentCheckUrl),
         response: `authOk=${initCheck}, initResponse=${initResponse}`,
@@ -561,7 +650,7 @@ export default function App() {
       expected: null,
       actual: {
         request: formatUrlForDisplay(loginUrl),
-        response: authCode ? `code=${authCode}&state=${authState ?? "-"}` : "",
+        response: effectiveAuthCode ? `code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}` : "",
         requestLabel: "Browser Redirect Request (GET)",
         copyRequest: loginUrl !== "not initialized" ? `curl -i "${loginUrl}"` : "",
         fullWidth: true
@@ -590,15 +679,15 @@ export default function App() {
           ? "/login-actions/authenticate (IdP (Keycloak) form)"
           : noRedirectMessage,
         response: arrivalHasCodeParam
-          ? authCode
-            ? `302 -> ${origin || "<app-origin>"}?code=${authCode}&state=${authState ?? "-"}; returned by arrivalUrl: ${arrivalUrl || currentUrl || "<current-url>"}; referrer: ${referrer || "<none>"}`
+          ? effectiveAuthCode
+            ? `302 -> ${origin || "<app-origin>"}?code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}; returned by arrivalUrl: ${arrivalUrl || currentUrl || "<current-url>"}; referrer: ${referrer || "<none>"}`
             : `returned by arrivalUrl: ${arrivalUrl || currentUrl || "<current-url>"}; referrer: ${referrer || "<none>"}`
           : noRedirectMessage,
         requestLabel: "Browser POST Request",
         copyRequest: "",
         copyResponse: arrivalHasCodeParam
-          ? authCode
-            ? `${origin || "<app-origin>"}?code=${authCode}&state=${authState ?? "-"}`
+          ? effectiveAuthCode
+            ? `${origin || "<app-origin>"}?code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}`
             : `${arrivalUrl || currentUrl || "<current-url>"}`
           : "",
         fullWidth: true
@@ -607,20 +696,25 @@ export default function App() {
     {
       expected: null,
       actual: {
-        request: `${tokenUrl}`,
+        request: arrivalHasCodeParam ? `${tokenUrl}` : null,
         response: auth.accessToken
-          ? `access_token=${maskTokenShort(auth.accessToken)}, id_token=${maskTokenShort(keycloak.idToken ?? "")}, refresh_token=${maskTokenShort(auth.refreshToken)}`
-          : "tokens pending",
+          ? formatJson({
+              access_token: maskTokenShort(auth.accessToken),
+              id_token: maskTokenShort(keycloak.idToken ?? ""),
+              refresh_token: maskTokenShort(auth.refreshToken),
+              token_type: "Bearer",
+              expires_in: auth.tokenParsed?.exp ? auth.tokenParsed.exp - Math.floor(Date.now() / 1000) : 3600
+            })
+          : null,
         requestLabel: "JS func POST",
-        headers: "Content-Type: application/x-www-form-urlencoded",
-        body: authCode
-          ? `grant_type=authorization_code&client_id=${keycloakClientId}&code=${authCode}&redirect_uri=${origin || "<redirect_uri>"}&code_verifier=${pkceVerifierPlaceholder}`
-          : `grant_type=authorization_code&client_id=${keycloakClientId}&code=<code>&redirect_uri=<redirect_uri>&code_verifier=<code_verifier>`,
-        copyRequest: authCode
+        headers: arrivalHasCodeParam ? "Content-Type: application/x-www-form-urlencoded" : null,
+        body: arrivalHasCodeParam
+          ? `grant_type=authorization_code&client_id=${keycloakClientId}&code=${effectiveAuthCode || "<code>"}&redirect_uri=${redirectUri}&code_verifier=${pkceVerifierDisplay}`
+          : null,
+        copyRequest: arrivalHasCodeParam
           ? `curl -i -X POST "${tokenUrl}" -H "Content-Type: application/x-www-form-urlencoded" ` +
-            `-d "grant_type=authorization_code&client_id=${keycloakClientId}&code=${authCode}&redirect_uri=${origin || "<redirect_uri>"}&code_verifier=${pkceVerifierPlaceholder}"`
-          : `curl -i -X POST "${tokenUrl}" -H "Content-Type: application/x-www-form-urlencoded" ` +
-            `-d "grant_type=authorization_code&client_id=${keycloakClientId}&code=<code>&redirect_uri=<redirect_uri>&code_verifier=<code_verifier>"`
+            `-d "grant_type=authorization_code&client_id=${keycloakClientId}&code=${codeEncoded}&redirect_uri=${redirectUriEncoded}&code_verifier=${verifierEncoded}"`
+          : null
       },
     },
     {
