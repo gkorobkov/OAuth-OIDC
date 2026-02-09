@@ -351,6 +351,23 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.__oidcDemo = {
+      keycloak,
+      auth,
+      authCode,
+      authState,
+      initCheck,
+      initResponse,
+      arrivalUrl,
+      referrer,
+      apiResult,
+      apiMeta,
+      pkceVerifier
+    };
+  }, [auth, authCode, authState, initCheck, initResponse, arrivalUrl, referrer, apiResult, apiMeta, pkceVerifier]);
+
   const handleLoginRedirect = () => {
     if (typeof window !== "undefined") {
       sessionStorage.setItem("kc_login_redirect", "1");
@@ -643,6 +660,7 @@ export default function App() {
         response: `authOk=${initCheck}, initResponse=${initResponse}`,
         requestLabel: "JS func GET",
         copyRequest: silentCheckFullUrl !== "not initialized" ? `curl -i "${silentCheckFullUrl}"` : "",
+        note: t.noteInitSaved,
         fullWidth: true
       },
     },
@@ -650,9 +668,12 @@ export default function App() {
       expected: null,
       actual: {
         request: formatUrlForDisplay(loginUrl),
-        response: effectiveAuthCode ? `code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}` : "",
+        response: effectiveAuthCode
+          ? `code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}`
+          : t.noRedirectYet,
         requestLabel: "Browser Redirect Request (GET)",
         copyRequest: loginUrl !== "not initialized" ? `curl -i "${loginUrl}"` : "",
+        note: t.noteNoSave,
         fullWidth: true
       },
     },
@@ -690,6 +711,7 @@ export default function App() {
             ? `${origin || "<app-origin>"}?code=${effectiveAuthCode}&state=${effectiveAuthState ?? "-"}`
             : `${arrivalUrl || currentUrl || "<current-url>"}`
           : "",
+        note: arrivalHasCodeParam ? t.noteAuthCodeSaved : t.noteNoSave,
         fullWidth: true
       },
     },
@@ -705,7 +727,7 @@ export default function App() {
               token_type: "Bearer",
               expires_in: auth.tokenParsed?.exp ? auth.tokenParsed.exp - Math.floor(Date.now() / 1000) : 3600
             })
-          : null,
+          : t.noResponseYet,
         requestLabel: "JS func POST",
         headers: arrivalHasCodeParam ? "Content-Type: application/x-www-form-urlencoded" : null,
         body: arrivalHasCodeParam
@@ -714,7 +736,8 @@ export default function App() {
         copyRequest: arrivalHasCodeParam
           ? `curl -i -X POST "${tokenUrl}" -H "Content-Type: application/x-www-form-urlencoded" ` +
             `-d "grant_type=authorization_code&client_id=${keycloakClientId}&code=${codeEncoded}&redirect_uri=${redirectUriEncoded}&code_verifier=${verifierEncoded}"`
-          : null
+          : null,
+        note: auth.accessToken ? t.noteTokensSaved : t.noteNoSave
       },
     },
     {
@@ -730,7 +753,8 @@ export default function App() {
         headers: `Authorization: Bearer ${maskTokenShort(auth.accessToken)}`,
         copyRequest: auth.accessToken
           ? `curl -i -H "Authorization: Bearer ${auth.accessToken}" "${apiBase}/secure/user"`
-          : `curl -i -H "Authorization: Bearer <access_token>" "${apiBase}/secure/user"`
+          : `curl -i -H "Authorization: Bearer <access_token>" "${apiBase}/secure/user"`,
+        note: apiMeta ? t.noteApiSaved : t.noteNoSave
       },
     },
     {
@@ -739,7 +763,8 @@ export default function App() {
         request: `${keycloakUrl}/realms/${keycloakRealm}/protocol/openid-connect/certs`,
         response: "JWK fetched and cached in backend logs",
         requestLabel: "Backend GET",
-        copyRequest: `curl -i "${keycloakUrl}/realms/${keycloakRealm}/protocol/openid-connect/certs"`
+        copyRequest: `curl -i "${keycloakUrl}/realms/${keycloakRealm}/protocol/openid-connect/certs"`,
+        note: t.noteJwksSaved
       },
     }
   ];
@@ -1135,6 +1160,12 @@ export default function App() {
                                   )}
                                 </div>
                               )
+                            )}
+                            {actual?.note && (
+                              <div className="flow-step-line">
+                                <span>{t.savedLabel}:</span>
+                                <code>{actual.note}</code>
+                              </div>
                             )}
                           </div>
                           </>
